@@ -890,10 +890,19 @@ function titleCards(items, device) {
   return cards;
 }
 
-function cardGrid(items, hasMore, columns, device) {
+// La rejilla lleva una clave por contexto. Kino guarda la posición de una lista
+// por su clave y la mantiene entre renders: con una clave fija, al cambiar de
+// pestaña o buscar, la lista nueva aparecía desplazada a la altura de la anterior.
+function listKey(tab, query, label) {
+  if (!query) return "cards-" + tab;
+  const safe = String(label || query).replace(/[^A-Za-z0-9._~-]/g, "").slice(0, 24) || "q";
+  return "cards-s-" + safe;
+}
+
+function cardGrid(items, hasMore, columns, device, key) {
   return {
     type: "ListView",
-    key: "cards",
+    key: key,
     flex: 1,
     fill: true,
     columns: columns,
@@ -975,29 +984,33 @@ function tagsPopup() {
   return { type: "popup", key: "tags", kind: "sheet", title: "Etiquetas", titleEn: "Tags", children: children };
 }
 
+// El pop-up se declara SIEMPRE, con el cuerpo que haya. Kino abre el nodo que ya
+// existe en el árbol actual y recién después lo redibuja con el cuerpo nuevo: si
+// el pop-up aparecía junto con la respuesta, el primer toque no encontraba nada
+// que abrir y el segundo sí. Ese era el «a la segunda anda».
 function itemMenu(menu) {
-  if (!menu || !menu.id) return null;
-  const url = site() + "/a/" + menu.id;
-  const title = String(menu.title || "").slice(0, 60);
-  const close = { close: "itemMenu" };
-  const rows = [
-    { type: "Text", text: String(menu.title || ""), style: "p", maxLines: 2, padding: { bottom: 8 } },
-  ];
-  if (menu.kind === "series") {
-    rows.push({ type: "ListTile", title: "Abrir en Kino", titleEn: "Open in Kino",
-      leading: { type: "Icon", name: "play" },
-      onTap: { ui: [close], go: { title: { ref: menu.ref, kind: "series", id: menu.id, title: title, adult: true } } } });
-  } else {
-    rows.push({ type: "ListTile", title: "Reproducir", titleEn: "Play",
-      leading: { type: "Icon", name: "play" },
-      onTap: { ui: [close], go: { play: { ref: menu.ref, kind: "movie", id: menu.id, title: title, adult: true } } } });
+  const rows = [];
+  if (menu && menu.id) {
+    const url = site() + "/a/" + menu.id;
+    const title = String(menu.title || "").slice(0, 60);
+    const close = { close: "itemMenu" };
+    rows.push({ type: "Text", text: String(menu.title || ""), style: "p", maxLines: 2, padding: { bottom: 8 } });
+    if (menu.kind === "series") {
+      rows.push({ type: "ListTile", title: "Abrir en Kino", titleEn: "Open in Kino",
+        leading: { type: "Icon", name: "play" },
+        onTap: { ui: [close], go: { title: { ref: menu.ref, kind: "series", id: menu.id, title: title, adult: true } } } });
+    } else {
+      rows.push({ type: "ListTile", title: "Reproducir", titleEn: "Play",
+        leading: { type: "Icon", name: "play" },
+        onTap: { ui: [close], go: { play: { ref: menu.ref, kind: "movie", id: menu.id, title: title, adult: true } } } });
+    }
+    rows.push({ type: "ListTile", title: "Copiar enlace", titleEn: "Copy link",
+      leading: { type: "Icon", name: "link" },
+      onTap: { ui: [close], go: { copy: { text: url, label: String(menu.title || "").slice(0, 40) } } } });
+    rows.push({ type: "ListTile", title: "Abrir en el navegador", titleEn: "Open in browser",
+      leading: { type: "Icon", name: "open_in_new" },
+      onTap: { ui: [close], go: { url: { href: url, title: title } } } });
   }
-  rows.push({ type: "ListTile", title: "Copiar enlace", titleEn: "Copy link",
-    leading: { type: "Icon", name: "link" },
-    onTap: { ui: [close], go: { copy: { text: url, label: String(menu.title || "").slice(0, 40) } } } });
-  rows.push({ type: "ListTile", title: "Abrir en el navegador", titleEn: "Open in browser",
-    leading: { type: "Icon", name: "open_in_new" },
-    onTap: { ui: [close], go: { url: { href: url, title: title } } } });
   return { type: "popup", key: "itemMenu", kind: "sheet", title: "Opciones", titleEn: "Options",
     onClose: { event: "menuClosed" }, children: rows };
 }
@@ -1023,11 +1036,10 @@ export async function screen(ctx) {
   if (error) children.push(failureState(error));
   else if (state.loaded !== true) children.push(loadingGrid(columns));
   else if (!items.length) children.push(emptyState(query, label));
-  else children.push(cardGrid(items, state.hasMore === true, columns, device));
+  else children.push(cardGrid(items, state.hasMore === true, columns, device, listKey(activeTab, query, label)));
 
   children.push(tagsPopup());
-  const menu = itemMenu(state.menu);
-  if (menu) children.push(menu);
+  children.push(itemMenu(state.menu));
 
   const tree = { type: "Scaffold", body: { type: "Column", children: children } };
   if (items.length) {
@@ -1127,7 +1139,10 @@ export async function screenEvent(event) {
     if (!wanted) return null;
     const shown = LABEL_OF_QUERY[wanted] || wanted;
     savePlace(tab, wanted, shown);
-    return await showPage(tab, wanted, 1, shown);
+    const answer = await showPage(tab, wanted, 1, shown);
+    // La hoja se cierra sola: elegir la etiqueta es la acción, no un paso previo.
+    answer.ui = [{ close: "tags" }];
+    return answer;
   }
 
   if (name === "clear") {
