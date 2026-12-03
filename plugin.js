@@ -168,18 +168,25 @@ const TAGS = {
   "4K": { query: "4k", match: ["4k", "uhd", "2160"] },
 };
 
+// Los needles se buscan como prefijo de palabra: "asian" ya no entra en
+// "caucasian" ni "teen" en "sixteen". Se compilan una vez, no por título.
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const TAG_MATCHERS = Object.keys(TAGS).map((label) => ({
+  label: label,
+  matchers: TAGS[label].match.map((needle) => new RegExp("(?:^|[^a-z0-9áéíóúüñ])" + escapeRegExp(needle), "i")),
+}));
+
 function extractTags(title) {
-  const haystack = " " + String(title || "").toLowerCase() + " ";
+  const haystack = String(title || "").toLowerCase();
   const found = [];
-  const seen = new Set();
-  for (const label of Object.keys(TAGS)) {
-    const needles = TAGS[label].match;
-    for (let i = 0; i < needles.length; i++) {
-      if (haystack.indexOf(needles[i]) !== -1) {
-        if (!seen.has(label)) {
-          seen.add(label);
-          found.push(label);
-        }
+  for (let i = 0; i < TAG_MATCHERS.length; i++) {
+    const entry = TAG_MATCHERS[i];
+    for (let k = 0; k < entry.matchers.length; k++) {
+      if (entry.matchers[k].test(haystack)) {
+        found.push(entry.label);
         break;
       }
     }
@@ -211,8 +218,11 @@ function overviewOf(album) {
   return parts.join(" · ").slice(0, 2000);
 }
 
-function badgesOf(videoCount) {
-  return videoCount > 1 ? [videoCount + " vídeos"] : [];
+function badgesOf(videoCount, title) {
+  const out = [];
+  if (/(?:^|[^a-z0-9])4k|(?:^|[^a-z0-9])uhd|2160/i.test(String(title || ""))) out.push("4K");
+  if (videoCount > 1) out.push(videoCount + " vídeos");
+  return out.slice(0, 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +271,7 @@ function itemFromCard(block) {
     poster: poster || undefined,
     overview: overviewOf({ user: user, views: views, videos: videoCount, tags: tags }),
     genres: tags.slice(0, 5),
-    badges: badgesOf(videoCount),
+    badges: badgesOf(videoCount, title),
     adult: true,
   };
 }
@@ -436,13 +446,59 @@ const HOME_ROWS = [
   { id: "amateur", title: "Amateur", path: "/search?q=amateur" },
 ];
 
+// Kino llama home() cada vez que se entra a Inicio: siete requests por visita es
+// demasiado. Cada fila se guarda diez minutos en kino.storage (clave por dominio) y,
+// si el sitio falla, se muestra la copia vieja en vez de una fila vacía.
+const HOME_TTL_MS = 10 * 60 * 1000;
+
+function homeRowKey(row) {
+  return "home:" + domain() + ":" + row.id;
+}
+
+function keptRow(row) {
+  try {
+    const raw = kino.storage.get(homeRowKey(row));
+    if (!raw) return null;
+    const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return value && typeof value === "object" && Array.isArray(value.items) ? value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function keepRow(row, items) {
+  try {
+    kino.storage.set(homeRowKey(row), JSON.stringify({ at: Date.now(), items: items }));
+  } catch (e) {
+    // el storage no puede romper Inicio
+  }
+}
+
 export async function home() {
+  const now = Date.now();
   const settled = await Promise.allSettled(
     HOME_ROWS.map(async (row) => {
       const url = site() + row.path;
-      const html = await getHtml(url);
-      const items = parseListing(html);
-      return { id: row.id, title: row.title, ref: url, genre: "peliculas", items: items };
+      const kept = keptRow(row);
+      if (kept && kept.items.length && now - (Number(kept.at) || 0) < HOME_TTL_MS) {
+        return { id: row.id, title: row.title, ref: url, genre: "peliculas", items: kept.items };
+      }
+      try {
+        const html = await getHtml(url);
+        const items = parseListing(html);
+        if (!items.length) {
+          if (kept && kept.items.length) return { id: row.id, title: row.title, ref: url, genre: "peliculas", items: kept.items };
+          return { id: row.id, title: row.title, ref: url, genre: "peliculas", items: [] };
+        }
+        keepRow(row, items);
+        return { id: row.id, title: row.title, ref: url, genre: "peliculas", items: items };
+      } catch (e) {
+        if (kept && kept.items.length) {
+          try { kino.log("fila " + row.id + " con la copia guardada: " + (e && e.message ? e.message : e)); } catch (_) {}
+          return { id: row.id, title: row.title, ref: url, genre: "peliculas", items: kept.items };
+        }
+        throw e;
+      }
     })
   );
 
@@ -594,6 +650,12 @@ export async function search(query) {
 // Las categorías son un TabBar, que es la fila de pestañas que Kino usa en Inicio.
 
 const SAVED_KEY = "browse";
+const HISTORY_KEY = "history";
+const HISTORY_MAX = 5;
+
+// El estado de una pantalla se corta en 64 KB: con la lista acumulada hay que
+// frenar en algún punto. 240 títulos son 80 filas de tres columnas.
+const MAX_ITEMS = 240;
 
 const CATEGORIES = [
   { id: "populares", label: "Populares", path: "/explore" },
@@ -605,13 +667,26 @@ const CATEGORIES = [
   { id: "amateur", label: "Amateur", path: "/search?q=amateur" },
 ];
 
-// Tres columnas en un teléfono (la rejilla de Inicio de Kino también usa 3 por
-// defecto), cuatro en una tablet y cinco en un televisor.
-const COLUMNS = { compact: 3, medium: 4, expanded: 5 };
+// Las etiquetas del plugin, agrupadas para la hoja de «Etiquetas». Las que no
+// están acá se siguen detectando en los títulos; esto es solo para explorar.
+const TAG_GROUPS = [
+  { title: "Prácticas", titleEn: "Practices", tags: ["Anal", "Doble penetración", "Tríos", "Gangbang",
+    "Creampie", "Facial", "Squirt", "BDSM", "Fetichismo", "Pies", "Cosplay", "Compilación", "Vintage", "Interracial"] },
+  { title: "Cuerpo", titleEn: "Body", tags: ["Tetas grandes", "Culonas", "MILF", "Maduras",
+    "Amateur", "Webcam", "Público", "4K"] },
+  { title: "Aspecto", titleEn: "Looks", tags: ["Rubias", "Morenas", "Pelirrojas", "Latinas", "Asiáticas", "Ebony"] },
+  { title: "Orientación", titleEn: "Orientation", tags: ["Lesbianas", "Gay", "Trans", "Hentai"] },
+  { title: "Nacionalidad", titleEn: "Nationality", tags: ["Españolas", "Rusas", "Japonesas", "Alemanas",
+    "Francesas", "Italianas", "Mexicanas", "Colombianas", "Argentinas", "Brasileñas", "Venezolanas"] },
+];
 
-// El estado de una pantalla se corta en 64 KB: con la lista acumulada hay que
-// frenar en algún punto. 240 títulos son 80 filas de tres columnas.
-const MAX_ITEMS = 240;
+function categoryOf(id) {
+  const wanted = String(id == null ? "" : id);
+  for (let i = 0; i < CATEGORIES.length; i++) {
+    if (CATEGORIES[i].id === wanted) return CATEGORIES[i];
+  }
+  return CATEGORIES[0];
+}
 
 // La tarjeta dibuja póster, título y distintivos, nada más: la sinopsis y los
 // géneros llegan de details(ref) al abrir el título. Guardar el item entero en el
@@ -624,18 +699,38 @@ function cardItem(item) {
   return card;
 }
 
-function categoryOf(id) {
-  const wanted = String(id == null ? "" : id);
-  for (let i = 0; i < CATEGORIES.length; i++) {
-    if (CATEGORIES[i].id === wanted) return CATEGORIES[i];
-  }
-  return CATEGORIES[0];
-}
-
 function categoryUrl(category, page) {
   const url = site() + category.path;
   return page > 1 ? withPage(url, page) : url;
 }
+
+// Cuántas carátulas por fila en el teléfono (ajuste del manifest); la tablet y el
+// televisor suman una y dos.
+function gridColumns() {
+  const raw = Number(kino.config.get("columns"));
+  const n = raw === 2 || raw === 3 || raw === 4 ? raw : 3;
+  return { compact: n, medium: Math.min(6, n + 1), expanded: Math.min(6, n + 2) };
+}
+
+function tagOptions(labels) {
+  const options = [];
+  for (let i = 0; i < labels.length; i++) {
+    const tag = TAGS[labels[i]];
+    if (tag) options.push({ value: tag.query, label: labels[i] });
+  }
+  return options;
+}
+
+// Del término de búsqueda del sitio a la etiqueta legible (para el resultado).
+const LABEL_OF_QUERY = (function () {
+  const map = {};
+  const labels = Object.keys(TAGS);
+  for (let i = 0; i < labels.length; i++) {
+    const query = TAGS[labels[i]].query;
+    if (!map[query]) map[query] = labels[i];
+  }
+  return map;
+})();
 
 async function loadCategory(category, page) {
   const html = await getHtml(categoryUrl(category, page));
@@ -653,7 +748,6 @@ function loadPlace() {
   try {
     const raw = kino.storage.get(SAVED_KEY);
     if (!raw) return null;
-    // El storage devuelve el texto tal cual se guardó; un objeto ya leído vale igual.
     const value = typeof raw === "string" ? JSON.parse(raw) : raw;
     return value && typeof value === "object" ? value : null;
   } catch (e) {
@@ -661,11 +755,34 @@ function loadPlace() {
   }
 }
 
-function savePlace(tab, query) {
+function savePlace(tab, query, label) {
   try {
-    kino.storage.set(SAVED_KEY, JSON.stringify({ tab: tab, query: query || "" }));
+    kino.storage.set(SAVED_KEY, JSON.stringify({ tab: tab, query: query || "", label: label || "" }));
   } catch (e) {
     // el storage no puede romper la pantalla
+  }
+}
+
+function loadHistory() {
+  try {
+    const raw = kino.storage.get(HISTORY_KEY);
+    if (!raw) return [];
+    const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(value)) return [];
+    return value.filter((v) => typeof v === "string" && v !== "").slice(0, HISTORY_MAX);
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveHistory(query) {
+  const text = String(query || "").trim().slice(0, 40);
+  if (!text) return;
+  try {
+    const kept = loadHistory().filter((v) => v.toLowerCase() !== text.toLowerCase());
+    kino.storage.set(HISTORY_KEY, JSON.stringify([text].concat(kept).slice(0, HISTORY_MAX)));
+  } catch (e) {
+    // el storage no puede romper el buscador
   }
 }
 
@@ -677,8 +794,8 @@ function messageOf(error) {
 // ---------------------------------------------------------------------------
 // Piezas del árbol
 // ---------------------------------------------------------------------------
-function searchField(query) {
-  return {
+function searchField(query, extra) {
+  const node = {
     type: "TextField",
     key: "q",
     kind: "search",
@@ -692,9 +809,44 @@ function searchField(query) {
     trailingLabel: "Buscar en EroMe",
     trailingLabelEn: "Search EroMe",
     onTrailingTap: { event: "search" },
-    // En una Column un hijo toma su ancho natural: el campo tiene que pedir el total.
+  };
+  const props = extra || {};
+  for (const key of Object.keys(props)) node[key] = props[key];
+  return node;
+}
+
+function searchRow(query) {
+  return {
+    type: "Row",
     fill: true,
-    padding: { start: 16, end: 16, top: 12, bottom: 8 },
+    align: "center",
+    gap: 4,
+    padding: { start: 16, end: 8, top: 12, bottom: 4 },
+    children: [
+      searchField(query, { flex: 1 }),
+      { type: "Button", variant: "icon", icon: "filter_list",
+        labelText: "Etiquetas", labelTextEn: "Tags", tooltip: "Buscar por etiqueta",
+        onPressed: { ui: [{ open: "tags" }] } },
+    ],
+  };
+}
+
+// Historial en una sola línea que se desliza: en un teléfono cinco chips
+// envolvían a dos líneas y se comían la rejilla.
+function historyRail(history) {
+  return {
+    type: "scroll",
+    direction: "horizontal",
+    fill: true,
+    padding: { start: 16, end: 16, bottom: 4 },
+    children: [{
+      type: "Row",
+      gap: 8,
+      children: history.map((q) => ({
+        type: "TextButton", labelText: q, labelTextEn: q,
+        onPressed: { event: "history", arg: q },
+      })),
+    }],
   };
 }
 
@@ -708,8 +860,8 @@ function categoryTabs(activeTab) {
   };
 }
 
-function resultBar(query) {
-  const short = query.slice(0, 40);
+function resultBar(label) {
+  const short = label.slice(0, 40);
   return {
     type: "Row",
     fill: true,
@@ -725,25 +877,44 @@ function resultBar(query) {
   };
 }
 
-function titleCards(items) {
-  return items.map((item, index) => ({
-    type: "titleCard",
-    key: "c-" + (item && item.id ? item.id : index),
-    item: item,
-  }));
+function titleCards(items, device) {
+  const cards = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const card = { type: "titleCard", key: "c-" + item.id, item: item,
+      // Pulsación larga: copiar el enlace, abrirlo fuera o reproducirlo.
+      onLongPress: { event: "menu", arg: item.id } };
+    if (i === 0 && device === "tv") card.autofocus = true;
+    cards.push(card);
+  }
+  return cards;
 }
 
-function cardGrid(items, hasMore) {
+function cardGrid(items, hasMore, columns, device) {
   return {
     type: "ListView",
     key: "cards",
     flex: 1,
     fill: true,
-    columns: COLUMNS,
+    columns: columns,
     padding: { start: 12, end: 12, top: 4, bottom: 12 },
-    items: titleCards(items),
+    items: titleCards(items, device),
     onEndReached: { event: "more" },
     done: !hasMore,
+  };
+}
+
+function loadingGrid(columns) {
+  const cards = [];
+  for (let i = 0; i < 6; i++) cards.push({ type: "skeleton", shape: "card", height: 200, radius: "medium" });
+  return {
+    type: "GridView",
+    flex: 1,
+    fill: true,
+    columns: columns,
+    gap: 12,
+    padding: { start: 12, end: 12, top: 8 },
+    children: cards,
   };
 }
 
@@ -760,26 +931,27 @@ function centered(children) {
   };
 }
 
-function emptyState(query) {
-  const short = query.slice(0, 40);
-  return {
-    type: "emptyState",
-    title: query ? "Sin resultados" : "Nada por aquí",
-    titleEn: query ? "No results" : "Nothing here",
-    text: query ? "EroMe no tiene títulos para «" + short + "»." : "EroMe no devolvió títulos en esta categoría.",
-    textEn: query ? "EroMe has no titles for “" + short + "”." : "EroMe returned no titles in this category.",
-    icon: "search",
-  };
-}
-
-// Kino dibuja el árbol una vez antes de que llegue `open`: sin esto se veía el
-// «Sin resultados» mientras el sitio todavía estaba respondiendo.
-function loadingState() {
+function emptyState(query, label) {
+  const short = (label || query).slice(0, 40);
   return centered([
-    { type: "CircularProgressIndicator", text: "Cargando EroMe…", textEn: "Loading EroMe…" },
+    {
+      type: "emptyState",
+      title: query ? "Sin resultados" : "Nada por aquí",
+      titleEn: query ? "No results" : "Nothing here",
+      text: query ? "EroMe no tiene títulos para «" + short + "»." : "EroMe no devolvió títulos en esta categoría.",
+      textEn: query ? "EroMe has no titles for “" + short + "”." : "EroMe returned no titles in this category.",
+      icon: "search",
+    },
+    query
+      ? { type: "Button", variant: "secondary", icon: "home", labelText: "Ver Populares",
+          labelTextEn: "See Popular", onPressed: { event: "tab", arg: "populares" } }
+      : { type: "Button", variant: "secondary", icon: "refresh", labelText: "Reintentar",
+          labelTextEn: "Try again", onPressed: { event: "retry" } },
   ]);
 }
 
+// Kino dibuja el árbol una vez antes de que llegue `open`: los esqueletos ocupan
+// el sitio de la rejilla en vez de un círculo girando en el medio.
 function failureState(error) {
   return centered([
     { type: "errorState", title: "No se pudo cargar", titleEn: "Could not load",
@@ -789,24 +961,80 @@ function failureState(error) {
   ]);
 }
 
+function tagsPopup() {
+  const children = [
+    { type: "Text", text: "Toca una etiqueta para buscar en todo EroMe",
+      textEn: "Tap a tag to search all of EroMe", style: "caption", color: "muted", padding: { bottom: 8 } },
+  ];
+  for (let i = 0; i < TAG_GROUPS.length; i++) {
+    const group = TAG_GROUPS[i];
+    children.push({ type: "Text", text: group.title, textEn: group.titleEn, style: "label", bold: true,
+      padding: { top: 12, bottom: 4 } });
+    children.push({ type: "Chips", key: "tg-" + i, options: tagOptions(group.tags), onChange: { event: "tag" } });
+  }
+  return { type: "popup", key: "tags", kind: "sheet", title: "Etiquetas", titleEn: "Tags", children: children };
+}
+
+function itemMenu(menu) {
+  if (!menu || !menu.id) return null;
+  const url = site() + "/a/" + menu.id;
+  const title = String(menu.title || "").slice(0, 60);
+  const close = { close: "itemMenu" };
+  const rows = [
+    { type: "Text", text: String(menu.title || ""), style: "p", maxLines: 2, padding: { bottom: 8 } },
+  ];
+  if (menu.kind === "series") {
+    rows.push({ type: "ListTile", title: "Abrir en Kino", titleEn: "Open in Kino",
+      leading: { type: "Icon", name: "play" },
+      onTap: { ui: [close], go: { title: { ref: menu.ref, kind: "series", id: menu.id, title: title, adult: true } } } });
+  } else {
+    rows.push({ type: "ListTile", title: "Reproducir", titleEn: "Play",
+      leading: { type: "Icon", name: "play" },
+      onTap: { ui: [close], go: { play: { ref: menu.ref, kind: "movie", id: menu.id, title: title, adult: true } } } });
+  }
+  rows.push({ type: "ListTile", title: "Copiar enlace", titleEn: "Copy link",
+    leading: { type: "Icon", name: "link" },
+    onTap: { ui: [close], go: { copy: { text: url, label: String(menu.title || "").slice(0, 40) } } } });
+  rows.push({ type: "ListTile", title: "Abrir en el navegador", titleEn: "Open in browser",
+    leading: { type: "Icon", name: "open_in_new" },
+    onTap: { ui: [close], go: { url: { href: url, title: title } } } });
+  return { type: "popup", key: "itemMenu", kind: "sheet", title: "Opciones", titleEn: "Options",
+    onClose: { event: "menuClosed" }, children: rows };
+}
+
 // ---------------------------------------------------------------------------
 // Pantalla
 // ---------------------------------------------------------------------------
 export async function screen(ctx) {
   const state = (ctx && ctx.state) || {};
+  const device = ctx && ctx.device;
   const query = String(state.query || "");
+  const label = String(state.label || query);
   const items = Array.isArray(state.items) ? state.items : [];
   const error = typeof state.error === "string" ? state.error : "";
   const activeTab = categoryOf(state.activeTab).id;
+  const columns = gridColumns();
+  const history = loadHistory();
 
-  const children = [searchField(query)];
-  children.push(query ? resultBar(query) : categoryTabs(activeTab));
+  const children = [searchRow(label)];
+  if (!query && history.length) children.push(historyRail(history));
+  children.push(query ? resultBar(label) : categoryTabs(activeTab));
+
   if (error) children.push(failureState(error));
-  else if (state.loaded !== true) children.push(loadingState());
-  else if (!items.length) children.push(centered([emptyState(query)]));
-  else children.push(cardGrid(items, state.hasMore === true));
+  else if (state.loaded !== true) children.push(loadingGrid(columns));
+  else if (!items.length) children.push(emptyState(query, label));
+  else children.push(cardGrid(items, state.hasMore === true, columns, device));
 
-  return { type: "Scaffold", body: { type: "Column", children: children } };
+  children.push(tagsPopup());
+  const menu = itemMenu(state.menu);
+  if (menu) children.push(menu);
+
+  const tree = { type: "Scaffold", body: { type: "Column", children: children } };
+  if (items.length) {
+    tree.floatingActionButton = { type: "fab", icon: "magic", tooltip: "Sorpréndeme", tooltipEn: "Surprise me",
+      onPressed: { event: "random" } };
+  }
+  return tree;
 }
 
 // ---------------------------------------------------------------------------
@@ -829,19 +1057,40 @@ function valueOf(event, state, key) {
   return typeof arg === "string" ? arg : "";
 }
 
-async function showPage(tab, query, page, ui) {
+// Cualquiera de los Chips de la hoja de etiquetas: el valor elegido es el término
+// de búsqueda del sitio.
+function chosenTag(event, state) {
+  const direct = valueOf(event, state, "tags");
+  if (direct) return direct;
+  const inputs = (state && state.inputs) || {};
+  for (const key of Object.keys(inputs)) {
+    if (key.indexOf("tg-") === 0 && typeof inputs[key] === "string" && inputs[key]) return inputs[key];
+  }
+  return "";
+}
+
+async function showPage(tab, query, page, label) {
   const category = categoryOf(tab);
-  const base = { activeTab: category.id, query: query, pageCursor: page, error: "", loaded: true };
-  let answer;
+  const shown = typeof label === "string" && label ? label : query;
+  const base = {
+    activeTab: category.id, query: query, label: shown, pageCursor: page,
+    error: "", loaded: true, inputs: { q: shown }, menu: null,
+  };
   try {
     const result = query ? await loadQuery(query, page) : await loadCategory(category, page);
-    answer = { state: Object.assign(base, { items: result.items.map(cardItem), hasMore: result.hasMore }) };
+    return { state: Object.assign(base, { items: result.items.map(cardItem), hasMore: result.hasMore }) };
   } catch (e) {
     try { kino.log("pantalla: " + messageOf(e)); } catch (_) {}
-    answer = { state: Object.assign(base, { items: [], hasMore: false, error: messageOf(e) }) };
+    return { state: Object.assign(base, { items: [], hasMore: false, error: messageOf(e) }) };
   }
-  if (ui) answer.ui = ui;
-  return answer;
+}
+
+async function startText(tab, text) {
+  const q = String(text || "").trim().slice(0, 100);
+  if (!q) return { toast: "Escribe algo para buscar", toastEn: "Type something to search" };
+  saveHistory(q);
+  savePlace(tab, q, q);
+  return await showPage(tab, q, 1, q);
 }
 
 export async function screenEvent(event) {
@@ -849,34 +1098,70 @@ export async function screenEvent(event) {
   const state = (event && event.state) || {};
   const tab = categoryOf(state.activeTab).id;
   const query = String(state.query || "");
+  const label = String(state.label || query);
 
   if (name === "open") {
     const saved = loadPlace() || {};
     const startTab = categoryOf(saved.tab).id;
     const startQuery = typeof saved.query === "string" ? saved.query.trim().slice(0, 100) : "";
-    return await showPage(startTab, startQuery, 1);
+    const startLabel = typeof saved.label === "string" && saved.label ? saved.label : startQuery;
+    return await showPage(startTab, startQuery, 1, startLabel);
   }
 
   if (name === "tab") {
     const wanted = categoryOf(valueOf(event, state, "tab")).id;
-    savePlace(wanted, "");
-    return await showPage(wanted, "", 1, [{ clear: "q" }]);
+    savePlace(wanted, "", "");
+    return await showPage(wanted, "", 1, "");
   }
 
   if (name === "search") {
-    const wanted = valueOf(event, state, "q").trim().slice(0, 100);
-    if (!wanted) return { toast: "Escribe algo para buscar", toastEn: "Type something to search" };
-    savePlace(tab, wanted);
-    return await showPage(tab, wanted, 1);
+    return await startText(tab, valueOf(event, state, "q"));
+  }
+
+  if (name === "history") {
+    return await startText(tab, valueOf(event, state, "recent"));
+  }
+
+  if (name === "tag") {
+    const wanted = chosenTag(event, state);
+    if (!wanted) return null;
+    const shown = LABEL_OF_QUERY[wanted] || wanted;
+    savePlace(tab, wanted, shown);
+    return await showPage(tab, wanted, 1, shown);
   }
 
   if (name === "clear") {
-    savePlace("populares", "");
-    return await showPage("populares", "", 1, [{ clear: "q" }]);
+    savePlace("populares", "", "");
+    return await showPage("populares", "", 1, "");
   }
 
   if (name === "retry") {
-    return await showPage(tab, query, 1);
+    return await showPage(tab, query, 1, label);
+  }
+
+  if (name === "random") {
+    const items = Array.isArray(state.items) ? state.items : [];
+    if (!items.length) return { toast: "Todavía no hay nada que sortear", toastEn: "Nothing to shuffle yet" };
+    const pick = items[Math.floor(Math.random() * items.length)];
+    if (!pick || !pick.ref) return null;
+    return { go: { title: { ref: pick.ref, kind: pick.kind === "series" ? "series" : "movie",
+      id: pick.id, title: pick.title, adult: true } } };
+  }
+
+  if (name === "menu") {
+    const id = String((event && event.arg) || "");
+    const items = Array.isArray(state.items) ? state.items : [];
+    let found = null;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i] && items[i].id === id) { found = items[i]; break; }
+    }
+    if (!found) return null;
+    return { state: { menu: { id: found.id, ref: found.ref, kind: found.kind, title: found.title } },
+      ui: [{ open: "itemMenu" }] };
+  }
+
+  if (name === "menuClosed") {
+    return { state: { menu: null } };
   }
 
   if (name === "more") {
