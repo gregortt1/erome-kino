@@ -6,8 +6,8 @@ Plugin de [Kino](https://github.com/kinotvapp/kino-light) que trae los vídeos p
 ## Qué hace
 
 - **Inicio** con 7 filas: Populares, Nuevos, Hetero, Hentai, Latinas, MILF, Amateur.
-- **Búsqueda** desde el buscador de una fila ("Ver más"): busca en todo el sitio, con páginas
-  siguientes, no solo entre lo ya cargado. La búsqueda general de Kino no muestra nada de EroMe.
+- **Explorar** (pantalla propia, Kino 0.9.74+): buscador integrado, chips de categorías y paginación infinita.
+  La búsqueda general de Kino no muestra nada de EroMe; desde aquí se busca en todo el sitio.
 - **Ver más** en cada fila, 36 álbumes por página.
 - **Álbum de un vídeo** → película. **Álbum con varios** → serie, un capítulo por vídeo.
 - Cada título muestra **autor, visitas, número de vídeos y etiquetas**.
@@ -41,3 +41,5 @@ En **Ajustes ▸ EroMe**:
 
 Plugin de uso personal. No aparece en la tienda de Kino. El repositorio se mantiene público porque
 Kino lee los archivos sin credenciales y un repo privado no se puede instalar.
+La pantalla "Explorar" requiere Kino 0.9.74 o superior; en versiones anteriores el plugin funciona
+normalmente por las filas de Inicio y la búsqueda integrada ("Ver más").

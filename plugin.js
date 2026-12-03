@@ -593,3 +593,288 @@ export async function search(query) {
   const last = lastPageOf(html, page);
   return { items: items, next: page < last ? String(page + 1) : undefined };
 }
+
+// ---------------------------------------------------------------------------
+// Pantalla de exploración (apiVersion 14 vía enhancements, apiVersion 8 sigue siendo el plugin)
+// ---------------------------------------------------------------------------
+// Cache local por sesión: sobrevive entre llamadas de la misma pantalla.
+var pageCache = null;       // Map<urlKey, HTML>
+var MAX_CACHE = 12;
+
+function getCache() {
+  if (!pageCache) pageCache = new Map();
+  return pageCache;
+}
+
+function evictCache() {
+  var c = getCache();
+  while (c.size >= MAX_CACHE) {
+    var first = c.keys().next().value;
+    c.delete(first);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rutas de la pantalla
+// ---------------------------------------------------------------------------
+var ROUTE_MAIN   = "main";
+var ROUTE_DETAIL = "detail";
+
+// ---------------------------------------------------------------------------
+// Categorías para la pantalla (id, etiqueta legible, URL absoluta)
+// ---------------------------------------------------------------------------
+var CATEGORIES = [
+  { id: "populares", label: "Populares", ref: "https://es.erome.com/explore" },
+  { id: "nuevos",    label: "Nuevos",    ref: "https://es.erome.com/explore/new" },
+  { id: "hetero",    label: "Hetero",    ref: "https://es.erome.com/version/straight" },
+  { id: "hentai",    label: "Hentai",    ref: "https://es.erome.com/version/hentai" },
+  { id: "latinas",   label: "Latinas",   ref: "https://es.erome.com/search?q=latina" },
+  { id: "milf",      label: "MILF",      ref: "https://es.erome.com/search?q=milf" },
+  { id: "amateur",   label: "Amateur",   ref: "https://es.erome.com/search?q=amateur" },
+];
+
+// Helpers reutilizables para loadBrowse / loadSearch
+function homeItems(html, category) { return parseListing(html, category); }
+function searchItems(html, q)      { return parseListing(html, q || "Buscar"); }
+
+// ---------------------------------------------------------------------------
+// Estado persistente del browse (por pestaña y cursor)
+// ---------------------------------------------------------------------------
+var browseState = {};  // key "tab:cursor" → { items, hasNext }
+
+function browseKey(tab, cursor) { return tab + ":" + cursor; }
+
+async function loadBrowse(tab, cursor) {
+  var key = browseKey(tab, cursor);
+  if (browseState[key]) return browseState[key];
+
+  var cat = CATEGORIES.find(function (c) { return c.id === tab; });
+  var url = cat ? cat.ref : site() + "/explore";
+  if (cursor > 1) url = withPage(url, cursor);
+
+  var html = await getHtml(url);
+  var items = homeItems(html, cat ? cat.label : "Explorar");
+  var last = lastPageOf(html, cursor);
+  var hasNext = cursor < last;
+
+  browseState[key] = { items: items, hasNext: hasNext };
+  evictCache();
+  return browseState[key];
+}
+
+async function loadSearch(q, cursor) {
+  var key = browseKey("_s:" + q, cursor);
+  if (browseState[key]) return browseState[key];
+
+  var html = await getHtml(searchUrl(q, cursor), 12000);
+  var items = searchItems(html, q);
+  var last = lastPageOf(html, cursor);
+  var hasNext = cursor < last;
+
+  browseState[key] = { items: items, hasNext: hasNext };
+  evictCache();
+  return browseState[key];
+}
+
+// ---------------------------------------------------------------------------
+// Screen: renderizado
+// ---------------------------------------------------------------------------
+export async function screen(ctx) {
+  var route = ctx.route && ctx.route.name || ROUTE_MAIN;
+  var params = ctx.route && ctx.route.params ? ctx.route.params : {};
+  if (route === ROUTE_DETAIL) return detailScreen(params.albumId, ctx);
+  return mainScreen(ctx);
+}
+
+function mainScreen(ctx) {
+  var state = ctx.state || {};
+  var device = ctx.device;
+  var activeTab = state.activeTab || "populares";
+  var query = String(state.query || "");
+  var rawItems = Array.isArray(state.items) ? state.items : [];
+  var hasMore = state.hasMore === true;
+  var loading = state.loading === true;
+
+  // Pestañas = categorías fijas
+  var tabs = CATEGORIES.slice(0, 6).map(function (c) {
+    return { value: c.id, label: c.label, labelEn: c.label };
+  });
+  var firstTab = tabs[0];
+  var sectionTitle = firstTab ? firstTab.label : "Explorar";
+
+  // Tarjetas
+  var cards = rawItems.map(function (item, i) {
+    return { type: "titleCard", key: "card" + i, item: item };
+  });
+
+  var bodyChildren = [
+    // Buscador
+    { type: "TextField", key: "q", kind: "search", labelText: "Buscar en EroMe", labelTextEn: "Search EroMe",
+      hintText: query || "Título o etiqueta", hintTextEn: "Title or tag", maxLength: 100,
+      onSubmitted: "search", trailingIcon: "search", trailingLabel: "Buscar", trailingLabelEn: "Search",
+      autofocus: device !== "tv" },
+    { type: "Divider" },
+    // Chips de categorías
+    { type: "Row", wrap: true, gap: 8, padding: { x: 16, bottom: 8 }, children: tabs.map(function (t) {
+      return { type: "Chip", label: t.label, labelEn: t.label, selected: t.value === activeTab,
+               onTap: { event: "tab", arg: t.value } };
+    })},
+    { type: "Text", text: sectionTitle, textEn: sectionTitle, style: "h6", padding: { left: 16, right: 16, bottom: 8 } },
+    // Grid de tarjetas
+    { type: "ListView", key: "cards", columns: { compact: 2, expanded: 4 }, items: cards,
+      empty: { type: "emptyState", title: "Sin resultados", titleEn: "No results", icon: "search" },
+      onEndReached: { event: "more" }, loadingMore: loading, done: !hasMore },
+    // Mensaje final
+    !hasMore && rawItems.length > 0 ? { type: "Text", text: query ? "Fin de resultados · " + rawItems.length + " títulos" : "Fin de página",
+      textEn: query ? "End of results · " + rawItems.length + " titles" : "End of page",
+      style: "caption", color: "muted", padding: { x: 16, top: 12 } } : null,
+    // Limpiar búsqueda
+    query ? { type: "Row", mainAxisAlignment: "spaceBetween", padding: { x: 16, top: 8 }, children: [
+      { type: "TextButton", labelText: "Limpiar búsqueda", labelTextEn: "Clear search",
+        onPressed: { event: "clearQuery" } }
+    ]} : null
+  ].filter(Boolean);
+
+  return {
+    type: "Scaffold",
+    appBar: { type: "AppBar", mergeWithKinoBar: true, dense: true,
+      title: "EroMe", titleEn: "EroMe",
+      leading: { type: "IconButton", icon: "close", labelText: "Cerrar", labelTextEn: "Close",
+                 onPressed: { go: { close: true } } } },
+    body: { type: "SingleChildScrollView", key: "mainScroll", flex: 1, children: bodyChildren }
+  };
+}
+
+function detailScreen(albumId, ctx) {
+  var state = ctx.state || {};
+  var album = state.currentAlbum;
+  if (!album || album.id !== albumId) {
+    return { type: "Scaffold", appBar: { type: "AppBar", mergeWithKinoBar: true, dense: true,
+      title: "Cargando…", titleEn: "Loading…",
+      leading: { type: "IconButton", icon: "arrow_back", labelText: "Atrás", labelTextEn: "Back",
+                 onPressed: { event: "back" } } },
+      body: { type: "Column", mainAxisAlignment: "center", children: [
+        { type: "CircularProgressIndicator" }
+      ]} };
+  }
+
+  var kids = [];
+  // Cabecera
+  kids.push({ type: "Column", gap: 12, padding: 16, children: [
+    album.poster ? { type: "Image", url: album.poster, alt: album.title, aspect: 2 / 3,
+                     headers: { Referer: site() + "/", "User-Agent": UA } } : null,
+    { type: "Text", text: album.title, textEn: album.title, style: "h4", bold: true },
+    { type: "Text", text: overviewOf(album), style: "body" },
+    album.tags && album.tags.length ? { type: "Row", wrap: true, gap: 8, children: album.tags.slice(0, 6).map(function (t) {
+      return { type: "Badge", text: t };
+    })} : null
+  ].filter(Boolean)});
+
+  kids.push({ type: "Divider" });
+
+  // Lista de vídeos
+  if (album.videos && album.videos.length) {
+    kids.push({ type: "Text", text: album.videos.length + " vídeo" + (album.videos.length > 1 ? "s" : ""),
+                textEn: album.videos.length + " video" + (album.videos.length > 1 ? "s" : ""),
+                style: "h6", padding: { left: 16, right: 16, bottom: 4 } });
+    album.videos.forEach(function (v, i) {
+      kids.push({ type: "ListTile", key: "ep" + i, leading: { type: "Text", text: String(i + 1), style: "caption" },
+                 title: v.title || ("Video " + (i + 1)),
+                 subtitle: v.duration ? formatDur(v.duration) : null,
+                 onTap: { go: { play: { ref: "e:" + albumId + ":" + i, kind: "episode" } } } });
+    });
+  }
+
+  return {
+    type: "Scaffold", appBar: { type: "AppBar", mergeWithKinoBar: true, dense: true,
+      title: album.title || "Detalle", titleEn: "Detail",
+      leading: { type: "IconButton", icon: "arrow_back", labelText: "Atrás", labelTextEn: "Back",
+                 onPressed: { event: "back" } } },
+    body: { type: "SingleChildScrollView", key: "detailScroll", flex: 1, children: kids }
+  };
+}
+
+function formatDur(sec) {
+  if (!sec || sec < 60) return sec + "s";
+  var m = Math.floor(sec / 60);
+  var s = sec % 60;
+  return m + ":" + (s < 10 ? "0" : "") + s;
+}
+
+// ---------------------------------------------------------------------------
+// Eventos de la pantalla
+// ---------------------------------------------------------------------------
+export async function screenEvent(event) {
+  var name = event.name;
+  var state = event.state || {};
+  // event.value viene de un campo (onSubmitted/onChanged), event.arg del SDK o de onTap con arg
+  var inputQ = String((event.value && event.value.q) || event.arg || (state.inputs && state.inputs.q) || "").trim();
+
+  if (name === "open") {
+    // Carga la primera página de la pestaña activa al abrir
+    var saved = null;
+    try { var sv = String(kino.storage.get("browse_state") || ""); if (sv) saved = JSON.parse(sv); } catch (_) {}
+    var tab = saved && saved.activeTab ? saved.activeTab : "populares";
+    var query = saved && saved.query ? saved.query : "";
+    var fresh = { activeTab: tab, query: query, items: [], hasMore: false, loading: true, pageCursor: 1, _tab: tab };
+    try {
+      var result = query ? await loadSearch(query, 1) : await loadBrowse(tab, 1);
+      return { state: Object.assign({}, fresh, { items: result.items, hasMore: result.hasNext, loading: false }) };
+    } catch (e) {
+      try { kino.log("screen open falló: " + e.message); } catch (_) {}
+      return { state: Object.assign({}, fresh, { loading: false }) };
+    }
+  }
+
+  if (name === "search") {
+    var q = inputQ || "";
+    if (!q) return { toast: "Escribe algo para buscar", toastEn: "Type something to search" };
+    // No retorna estado todavía — carga primero
+    try {
+      var sr = await loadSearch(q, 1);
+      return { state: { activeTab: "_s", query: q, items: sr.items, hasMore: sr.hasNext, loading: false, pageCursor: 1, _tab: q }, inputs: { q: q } };
+    } catch (e) {
+      try { kino.log("screen search falló: " + e.message); } catch (_) {}
+      return { state: { activeTab: "_s", query: q, items: [], hasMore: false, loading: false, pageCursor: 1, _tab: q }, inputs: { q: "" } };
+    }
+  }
+
+  if (name === "clearQuery") {
+    return { state: Object.assign({}, state, { activeTab: "populares", query: "", items: [], hasMore: false, loading: false, pageCursor: 1, _tab: null }), inputs: { q: "" } };
+  }
+
+  if (name === "tab") {
+    var tab = event.arg || "populares";
+    // Si ya tenemos datos para esta pestaña en el estado actual, los reutilizamos
+    if (state._tab === tab && state.items && state.items.length) {
+      return { state: Object.assign({}, state, { activeTab: tab }), inputs: { q: "" } };
+    }
+    // Carga fresca desde cero
+    try {
+      var tr = await loadBrowse(tab, 1);
+      return { state: Object.assign({}, state, { activeTab: tab, items: tr.items, hasMore: tr.hasNext, loading: false, pageCursor: 1, _tab: tab }), inputs: { q: "" } };
+    } catch (e) {
+      try { kino.log("screen tab falló: " + e.message); } catch (_) {}
+      return { state: Object.assign({}, state, { activeTab: tab, loading: false }), inputs: { q: "" } };
+    }
+  }
+
+  if (name === "more") {
+    var cur = Number(state.pageCursor) || 1;
+    if (!state.hasMore) return null;
+    var next = cur + 1;
+    try {
+      var mr = state.query ? await loadSearch(state.query, next) : await loadBrowse(state.activeTab, next);
+      return { state: Object.assign({}, state, { items: state.items.concat(mr.items), hasMore: mr.hasNext, pageCursor: next, loading: false }) };
+    } catch (e) {
+      try { kino.log("screen more falló: " + e.message); } catch (_) {}
+      return { state: Object.assign({}, state, { loading: false }) };
+    }
+  }
+
+  if (name === "back") {
+    return { route: { pop: true } };
+  }
+
+  return null;
+}
