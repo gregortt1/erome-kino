@@ -7,8 +7,8 @@
 //
 // EroMe has no public API and no /tag/ endpoint: the grid and the album pages
 // are server-rendered HTML, so everything below is a scrape with a handful of
-// regexes. Tags come from the site's own taxonomy (orientation, search) plus
-// keyword matching on each album title.
+// regexes. Las etiquetas salen de las palabras clave de cada título: el sitio no
+// publica una taxonomía, así que la que se muestra es la que el plugin sostiene.
 
 const DEFAULT_DOMAIN = "es.erome.com";
 const UA =
@@ -168,15 +168,7 @@ const TAGS = {
   "4K": { query: "4k", match: ["4k", "uhd", "2160"] },
 };
 
-const CATEGORY_TAGS = {
-  Todos: 1,
-  Populares: 1,
-  Nuevos: 1,
-  Buscar: 1,
-  Etiquetas: 1,
-};
-
-function extractTags(title, category) {
+function extractTags(title) {
   const haystack = " " + String(title || "").toLowerCase() + " ";
   const found = [];
   const seen = new Set();
@@ -191,11 +183,6 @@ function extractTags(title, category) {
         break;
       }
     }
-  }
-  const extra = String(category || "").trim();
-  if (extra && !CATEGORY_TAGS[extra] && !seen.has(extra) && extra.length <= 30) {
-    seen.add(extra);
-    found.unshift(extra);
   }
   return found.slice(0, 8);
 }
@@ -224,12 +211,8 @@ function overviewOf(album) {
   return parts.join(" · ").slice(0, 2000);
 }
 
-function badgesOf(category, videoCount) {
-  const out = [];
-  const label = String(category || "").trim();
-  if (label && label.length <= 20 && !CATEGORY_TAGS[label]) out.push(label);
-  if (videoCount > 1 && out.length < 3) out.push(videoCount + " vídeos");
-  return out;
+function badgesOf(videoCount) {
+  return videoCount > 1 ? [videoCount + " vídeos"] : [];
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +220,7 @@ function badgesOf(category, videoCount) {
 // ---------------------------------------------------------------------------
 const CARD_RE = /<div class="col-lg-\d[^"]*album"[^>]*id="album-\d+"/g;
 
-function itemFromCard(block, category) {
+function itemFromCard(block) {
   const idMatch = /\/a\/([A-Za-z0-9]+)/.exec(block);
   if (!idMatch) return null;
   const id = idMatch[1];
@@ -267,7 +250,7 @@ function itemFromCard(block, category) {
   const viewsMatch = /class="album-bottom-views"[^>]*>[\s\S]*?<\/svg>\s*([^<]*)</.exec(block);
   const views = viewsMatch ? parseCount(viewsMatch[1]) : 0;
 
-  const tags = extractTags(title, category);
+  const tags = extractTags(title);
   const isSeries = videoCount > 1;
 
   return {
@@ -278,12 +261,12 @@ function itemFromCard(block, category) {
     poster: poster || undefined,
     overview: overviewOf({ user: user, views: views, videos: videoCount, tags: tags }),
     genres: tags.slice(0, 5),
-    badges: badgesOf(category, videoCount),
+    badges: badgesOf(videoCount),
     adult: true,
   };
 }
 
-function parseListing(html, category) {
+function parseListing(html) {
   const starts = [];
   CARD_RE.lastIndex = 0;
   let m;
@@ -293,7 +276,7 @@ function parseListing(html, category) {
   const seen = new Set();
   for (let i = 0; i < starts.length; i++) {
     const end = i + 1 < starts.length ? starts[i + 1] : html.length;
-    const item = itemFromCard(html.slice(starts[i], end), category);
+    const item = itemFromCard(html.slice(starts[i], end));
     if (!item || seen.has(item.id)) continue;
     seen.add(item.id);
     items.push(item);
@@ -412,7 +395,7 @@ function parseAlbum(html, id) {
     videos: videos,
     images: [],
     poster: poster || (videos[0] && videos[0].poster) || "",
-    tags: extractTags(title, ""),
+    tags: extractTags(title),
   };
 }
 
@@ -458,7 +441,7 @@ export async function home() {
     HOME_ROWS.map(async (row) => {
       const url = site() + row.path;
       const html = await getHtml(url);
-      const items = parseListing(html, row.title);
+      const items = parseListing(html);
       return { id: row.id, title: row.title, ref: url, genre: "peliculas", items: items };
     })
   );
@@ -493,7 +476,7 @@ export async function browse(ref, cursor) {
   const page = isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1;
 
   const html = await getHtml(page > 1 ? withPage(url, page) : url);
-  const items = parseListing(html, categoryOfUrl(url));
+  const items = parseListing(html);
   const last = lastPageOf(html, page);
   return { items: items, next: page < last ? String(page + 1) : undefined };
 }
@@ -588,292 +571,329 @@ export async function search(query) {
   const page = isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1;
 
   const html = await getHtml(searchUrl(q, page), 12000);
-  const items = parseListing(html, "Buscar");
+  const items = parseListing(html);
 
   const last = lastPageOf(html, page);
   return { items: items, next: page < last ? String(page + 1) : undefined };
 }
 
 // ---------------------------------------------------------------------------
-// Pantalla de exploración (apiVersion 14 vía enhancements, apiVersion 8 sigue siendo el plugin)
+// Pantalla de exploración (apiVersion 14 vía enhancements; el plugin sigue en 8)
 // ---------------------------------------------------------------------------
-// Cache local por sesión: sobrevive entre llamadas de la misma pantalla.
-var pageCache = null;       // Map<urlKey, HTML>
-var MAX_CACHE = 12;
+// Kino ya dibuja la barra de una pantalla completa: el título del manifest
+// («Explorar») y su botón de cerrar. Por eso el árbol no lleva AppBar:
+// `mergeWithKinoBar` pide apiVersion 19 y, sin él, el AppBar propio se apilaba
+// debajo del de Kino (dos barras y dos aspas).
+//
+// El cuerpo va dentro de un Scaffold para que la pantalla tenga altura acotada.
+// Dentro de un scroll la lista se dibuja plana, cada tarjeta toma el alto de su
+// miniatura y la rejilla sale despareja; con altura acotada y `flex`, la lista
+// es una rejilla perezosa que se desplaza sola y pide más al llegar al final.
+//
+// Nada de `Chip`: no es un widget de Kino (se descartaba con «unknown widget»).
+// Las categorías son un TabBar, que es la fila de pestañas que Kino usa en Inicio.
 
-function getCache() {
-  if (!pageCache) pageCache = new Map();
-  return pageCache;
-}
+const SAVED_KEY = "browse";
 
-function evictCache() {
-  var c = getCache();
-  while (c.size >= MAX_CACHE) {
-    var first = c.keys().next().value;
-    c.delete(first);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Rutas de la pantalla
-// ---------------------------------------------------------------------------
-var ROUTE_MAIN   = "main";
-var ROUTE_DETAIL = "detail";
-
-// ---------------------------------------------------------------------------
-// Categorías para la pantalla (id, etiqueta legible, URL absoluta)
-// ---------------------------------------------------------------------------
-var CATEGORIES = [
-  { id: "populares", label: "Populares", ref: "https://es.erome.com/explore" },
-  { id: "nuevos",    label: "Nuevos",    ref: "https://es.erome.com/explore/new" },
-  { id: "hetero",    label: "Hetero",    ref: "https://es.erome.com/version/straight" },
-  { id: "hentai",    label: "Hentai",    ref: "https://es.erome.com/version/hentai" },
-  { id: "latinas",   label: "Latinas",   ref: "https://es.erome.com/search?q=latina" },
-  { id: "milf",      label: "MILF",      ref: "https://es.erome.com/search?q=milf" },
-  { id: "amateur",   label: "Amateur",   ref: "https://es.erome.com/search?q=amateur" },
+const CATEGORIES = [
+  { id: "populares", label: "Populares", path: "/explore" },
+  { id: "nuevos", label: "Nuevos", path: "/explore/new" },
+  { id: "hetero", label: "Hetero", path: "/version/straight" },
+  { id: "hentai", label: "Hentai", path: "/version/hentai" },
+  { id: "latinas", label: "Latinas", path: "/search?q=latina" },
+  { id: "milf", label: "MILF", path: "/search?q=milf" },
+  { id: "amateur", label: "Amateur", path: "/search?q=amateur" },
 ];
 
-// Helpers reutilizables para loadBrowse / loadSearch
-function homeItems(html, category) { return parseListing(html, category); }
-function searchItems(html, q)      { return parseListing(html, q || "Buscar"); }
+// Tres columnas en un teléfono (la rejilla de Inicio de Kino también usa 3 por
+// defecto), cuatro en una tablet y cinco en un televisor.
+const COLUMNS = { compact: 3, medium: 4, expanded: 5 };
 
-// ---------------------------------------------------------------------------
-// Estado persistente del browse (por pestaña y cursor)
-// ---------------------------------------------------------------------------
-var browseState = {};  // key "tab:cursor" → { items, hasNext }
+// El estado de una pantalla se corta en 64 KB: con la lista acumulada hay que
+// frenar en algún punto. 240 títulos son 80 filas de tres columnas.
+const MAX_ITEMS = 240;
 
-function browseKey(tab, cursor) { return tab + ":" + cursor; }
-
-async function loadBrowse(tab, cursor) {
-  var key = browseKey(tab, cursor);
-  if (browseState[key]) return browseState[key];
-
-  var cat = CATEGORIES.find(function (c) { return c.id === tab; });
-  var url = cat ? cat.ref : site() + "/explore";
-  if (cursor > 1) url = withPage(url, cursor);
-
-  var html = await getHtml(url);
-  var items = homeItems(html, cat ? cat.label : "Explorar");
-  var last = lastPageOf(html, cursor);
-  var hasNext = cursor < last;
-
-  browseState[key] = { items: items, hasNext: hasNext };
-  evictCache();
-  return browseState[key];
+// La tarjeta dibuja póster, título y distintivos, nada más: la sinopsis y los
+// géneros llegan de details(ref) al abrir el título. Guardar el item entero en el
+// estado no cambia la pantalla y la infla.
+function cardItem(item) {
+  const card = { id: item.id, ref: item.ref, title: item.title, kind: item.kind };
+  if (item.poster) card.poster = item.poster;
+  if (item.badges && item.badges.length) card.badges = item.badges;
+  card.adult = true;
+  return card;
 }
 
-async function loadSearch(q, cursor) {
-  var key = browseKey("_s:" + q, cursor);
-  if (browseState[key]) return browseState[key];
+function categoryOf(id) {
+  const wanted = String(id == null ? "" : id);
+  for (let i = 0; i < CATEGORIES.length; i++) {
+    if (CATEGORIES[i].id === wanted) return CATEGORIES[i];
+  }
+  return CATEGORIES[0];
+}
 
-  var html = await getHtml(searchUrl(q, cursor), 12000);
-  var items = searchItems(html, q);
-  var last = lastPageOf(html, cursor);
-  var hasNext = cursor < last;
+function categoryUrl(category, page) {
+  const url = site() + category.path;
+  return page > 1 ? withPage(url, page) : url;
+}
 
-  browseState[key] = { items: items, hasNext: hasNext };
-  evictCache();
-  return browseState[key];
+async function loadCategory(category, page) {
+  const html = await getHtml(categoryUrl(category, page));
+  return { items: parseListing(html), hasMore: page < lastPageOf(html, page) };
+}
+
+async function loadQuery(query, page) {
+  const html = await getHtml(searchUrl(query, page), 12000);
+  return { items: parseListing(html), hasMore: page < lastPageOf(html, page) };
+}
+
+// Dónde quedó la persona: la pestaña y la búsqueda, no la lista (esa vuelve del
+// sitio). Si el storage falla, la pantalla abre en Populares y ya.
+function loadPlace() {
+  try {
+    const raw = kino.storage.get(SAVED_KEY);
+    if (!raw) return null;
+    // El storage devuelve el texto tal cual se guardó; un objeto ya leído vale igual.
+    const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return value && typeof value === "object" ? value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function savePlace(tab, query) {
+  try {
+    kino.storage.set(SAVED_KEY, JSON.stringify({ tab: tab, query: query || "" }));
+  } catch (e) {
+    // el storage no puede romper la pantalla
+  }
+}
+
+function messageOf(error) {
+  const text = typeof error === "string" ? error : error && error.message ? String(error.message) : "";
+  return text ? text.slice(0, 160) : "EroMe no respondió";
 }
 
 // ---------------------------------------------------------------------------
-// Screen: renderizado
+// Piezas del árbol
+// ---------------------------------------------------------------------------
+function searchField(query) {
+  return {
+    type: "TextField",
+    key: "q",
+    kind: "search",
+    labelText: "Buscar en EroMe",
+    labelTextEn: "Search EroMe",
+    maxLength: 100,
+    value: query,
+    onSubmitted: { event: "search" },
+    // El icono del final necesita las tres cosas: icono, etiqueta y acción.
+    trailingIcon: "search",
+    trailingLabel: "Buscar en EroMe",
+    trailingLabelEn: "Search EroMe",
+    onTrailingTap: { event: "search" },
+    // En una Column un hijo toma su ancho natural: el campo tiene que pedir el total.
+    fill: true,
+    padding: { start: 16, end: 16, top: 12, bottom: 8 },
+  };
+}
+
+function categoryTabs(activeTab) {
+  return {
+    type: "TabBar",
+    tabs: CATEGORIES.map((c) => ({ value: c.id, label: c.label })),
+    value: activeTab,
+    onChanged: { event: "tab" },
+    fill: true,
+  };
+}
+
+function resultBar(query) {
+  const short = query.slice(0, 40);
+  return {
+    type: "Row",
+    fill: true,
+    justify: "spaceBetween",
+    align: "center",
+    gap: 8,
+    padding: { start: 16, end: 8, bottom: 4 },
+    children: [
+      { type: "Text", text: "Resultados: «" + short + "»", textEn: "Results: “" + short + "”",
+        style: "label", color: "muted", maxLines: 1, flex: 1 },
+      { type: "TextButton", labelText: "Limpiar", labelTextEn: "Clear", onPressed: { event: "clear" } },
+    ],
+  };
+}
+
+function titleCards(items) {
+  return items.map((item, index) => ({
+    type: "titleCard",
+    key: "c-" + (item && item.id ? item.id : index),
+    item: item,
+  }));
+}
+
+function cardGrid(items, hasMore) {
+  return {
+    type: "ListView",
+    key: "cards",
+    flex: 1,
+    fill: true,
+    columns: COLUMNS,
+    padding: { start: 12, end: 12, top: 4, bottom: 12 },
+    items: titleCards(items),
+    onEndReached: { event: "more" },
+    done: !hasMore,
+  };
+}
+
+function centered(children) {
+  return {
+    type: "Column",
+    flex: 1,
+    fill: true,
+    justify: "center",
+    align: "center",
+    gap: 12,
+    padding: { start: 24, end: 24 },
+    children: children,
+  };
+}
+
+function emptyState(query) {
+  const short = query.slice(0, 40);
+  return {
+    type: "emptyState",
+    title: query ? "Sin resultados" : "Nada por aquí",
+    titleEn: query ? "No results" : "Nothing here",
+    text: query ? "EroMe no tiene títulos para «" + short + "»." : "EroMe no devolvió títulos en esta categoría.",
+    textEn: query ? "EroMe has no titles for “" + short + "”." : "EroMe returned no titles in this category.",
+    icon: "search",
+  };
+}
+
+// Kino dibuja el árbol una vez antes de que llegue `open`: sin esto se veía el
+// «Sin resultados» mientras el sitio todavía estaba respondiendo.
+function loadingState() {
+  return centered([
+    { type: "CircularProgressIndicator", text: "Cargando EroMe…", textEn: "Loading EroMe…" },
+  ]);
+}
+
+function failureState(error) {
+  return centered([
+    { type: "errorState", title: "No se pudo cargar", titleEn: "Could not load",
+      text: messageOf(error), icon: "warning" },
+    { type: "Button", variant: "secondary", icon: "refresh",
+      labelText: "Reintentar", labelTextEn: "Try again", onPressed: { event: "retry" } },
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Pantalla
 // ---------------------------------------------------------------------------
 export async function screen(ctx) {
-  var route = ctx.route && ctx.route.name || ROUTE_MAIN;
-  var params = ctx.route && ctx.route.params ? ctx.route.params : {};
-  if (route === ROUTE_DETAIL) return detailScreen(params.albumId, ctx);
-  return mainScreen(ctx);
-}
+  const state = (ctx && ctx.state) || {};
+  const query = String(state.query || "");
+  const items = Array.isArray(state.items) ? state.items : [];
+  const error = typeof state.error === "string" ? state.error : "";
+  const activeTab = categoryOf(state.activeTab).id;
 
-function mainScreen(ctx) {
-  var state = ctx.state || {};
-  var device = ctx.device;
-  var activeTab = state.activeTab || "populares";
-  var query = String(state.query || "");
-  var rawItems = Array.isArray(state.items) ? state.items : [];
-  var hasMore = state.hasMore === true;
-  var loading = state.loading === true;
+  const children = [searchField(query)];
+  children.push(query ? resultBar(query) : categoryTabs(activeTab));
+  if (error) children.push(failureState(error));
+  else if (state.loaded !== true) children.push(loadingState());
+  else if (!items.length) children.push(centered([emptyState(query)]));
+  else children.push(cardGrid(items, state.hasMore === true));
 
-  // Pestañas = categorías fijas
-  var tabs = CATEGORIES.slice(0, 6).map(function (c) {
-    return { value: c.id, label: c.label, labelEn: c.label };
-  });
-  var firstTab = tabs[0];
-  var sectionTitle = firstTab ? firstTab.label : "Explorar";
-
-  // Tarjetas
-  var cards = rawItems.map(function (item, i) {
-    return { type: "titleCard", key: "card" + i, item: item };
-  });
-
-  var bodyChildren = [
-    // Buscador
-    { type: "TextField", key: "q", kind: "search", labelText: "Buscar en EroMe", labelTextEn: "Search EroMe",
-      hintText: query || "Título o etiqueta", hintTextEn: "Title or tag", maxLength: 100,
-      onSubmitted: "search", trailingIcon: "search", trailingLabel: "Buscar", trailingLabelEn: "Search",
-      autofocus: device !== "tv" },
-    { type: "Divider" },
-    // Chips de categorías
-    { type: "Row", wrap: true, gap: 8, padding: { x: 16, bottom: 8 }, children: tabs.map(function (t) {
-      return { type: "Chip", label: t.label, labelEn: t.label, selected: t.value === activeTab,
-               onTap: { event: "tab", arg: t.value } };
-    })},
-    { type: "Text", text: sectionTitle, textEn: sectionTitle, style: "h6", padding: { left: 16, right: 16, bottom: 8 } },
-    // Grid de tarjetas
-    { type: "ListView", key: "cards", columns: { compact: 2, expanded: 4 }, items: cards,
-      empty: { type: "emptyState", title: "Sin resultados", titleEn: "No results", icon: "search" },
-      onEndReached: { event: "more" }, loadingMore: loading, done: !hasMore },
-    // Mensaje final
-    !hasMore && rawItems.length > 0 ? { type: "Text", text: query ? "Fin de resultados · " + rawItems.length + " títulos" : "Fin de página",
-      textEn: query ? "End of results · " + rawItems.length + " titles" : "End of page",
-      style: "caption", color: "muted", padding: { x: 16, top: 12 } } : null,
-    // Limpiar búsqueda
-    query ? { type: "Row", mainAxisAlignment: "spaceBetween", padding: { x: 16, top: 8 }, children: [
-      { type: "TextButton", labelText: "Limpiar búsqueda", labelTextEn: "Clear search",
-        onPressed: { event: "clearQuery" } }
-    ]} : null
-  ].filter(Boolean);
-
-  return {
-    type: "Scaffold",
-    appBar: { type: "AppBar", mergeWithKinoBar: true, dense: true,
-      title: "EroMe", titleEn: "EroMe",
-      leading: { type: "IconButton", icon: "close", labelText: "Cerrar", labelTextEn: "Close",
-                 onPressed: { go: { close: true } } } },
-    body: { type: "SingleChildScrollView", key: "mainScroll", flex: 1, children: bodyChildren }
-  };
-}
-
-function detailScreen(albumId, ctx) {
-  var state = ctx.state || {};
-  var album = state.currentAlbum;
-  if (!album || album.id !== albumId) {
-    return { type: "Scaffold", appBar: { type: "AppBar", mergeWithKinoBar: true, dense: true,
-      title: "Cargando…", titleEn: "Loading…",
-      leading: { type: "IconButton", icon: "arrow_back", labelText: "Atrás", labelTextEn: "Back",
-                 onPressed: { event: "back" } } },
-      body: { type: "Column", mainAxisAlignment: "center", children: [
-        { type: "CircularProgressIndicator" }
-      ]} };
-  }
-
-  var kids = [];
-  // Cabecera
-  kids.push({ type: "Column", gap: 12, padding: 16, children: [
-    album.poster ? { type: "Image", url: album.poster, alt: album.title, aspect: 2 / 3,
-                     headers: { Referer: site() + "/", "User-Agent": UA } } : null,
-    { type: "Text", text: album.title, textEn: album.title, style: "h4", bold: true },
-    { type: "Text", text: overviewOf(album), style: "body" },
-    album.tags && album.tags.length ? { type: "Row", wrap: true, gap: 8, children: album.tags.slice(0, 6).map(function (t) {
-      return { type: "Badge", text: t };
-    })} : null
-  ].filter(Boolean)});
-
-  kids.push({ type: "Divider" });
-
-  // Lista de vídeos
-  if (album.videos && album.videos.length) {
-    kids.push({ type: "Text", text: album.videos.length + " vídeo" + (album.videos.length > 1 ? "s" : ""),
-                textEn: album.videos.length + " video" + (album.videos.length > 1 ? "s" : ""),
-                style: "h6", padding: { left: 16, right: 16, bottom: 4 } });
-    album.videos.forEach(function (v, i) {
-      kids.push({ type: "ListTile", key: "ep" + i, leading: { type: "Text", text: String(i + 1), style: "caption" },
-                 title: v.title || ("Video " + (i + 1)),
-                 subtitle: v.duration ? formatDur(v.duration) : null,
-                 onTap: { go: { play: { ref: "e:" + albumId + ":" + i, kind: "episode" } } } });
-    });
-  }
-
-  return {
-    type: "Scaffold", appBar: { type: "AppBar", mergeWithKinoBar: true, dense: true,
-      title: album.title || "Detalle", titleEn: "Detail",
-      leading: { type: "IconButton", icon: "arrow_back", labelText: "Atrás", labelTextEn: "Back",
-                 onPressed: { event: "back" } } },
-    body: { type: "SingleChildScrollView", key: "detailScroll", flex: 1, children: kids }
-  };
-}
-
-function formatDur(sec) {
-  if (!sec || sec < 60) return sec + "s";
-  var m = Math.floor(sec / 60);
-  var s = sec % 60;
-  return m + ":" + (s < 10 ? "0" : "") + s;
+  return { type: "Scaffold", body: { type: "Column", children: children } };
 }
 
 // ---------------------------------------------------------------------------
-// Eventos de la pantalla
+// Eventos
 // ---------------------------------------------------------------------------
+// El valor de un campo puede llegar como texto, como lista o como objeto por
+// clave; el estado de los inputs es la última red.
+function valueOf(event, state, key) {
+  const value = event && event.value;
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] === "string") return value[i];
+    }
+  }
+  if (value && typeof value === "object" && typeof value[key] === "string") return value[key];
+  const inputs = state && state.inputs;
+  if (inputs && typeof inputs[key] === "string") return inputs[key];
+  const arg = event && event.arg;
+  return typeof arg === "string" ? arg : "";
+}
+
+async function showPage(tab, query, page, ui) {
+  const category = categoryOf(tab);
+  const base = { activeTab: category.id, query: query, pageCursor: page, error: "", loaded: true };
+  let answer;
+  try {
+    const result = query ? await loadQuery(query, page) : await loadCategory(category, page);
+    answer = { state: Object.assign(base, { items: result.items.map(cardItem), hasMore: result.hasMore }) };
+  } catch (e) {
+    try { kino.log("pantalla: " + messageOf(e)); } catch (_) {}
+    answer = { state: Object.assign(base, { items: [], hasMore: false, error: messageOf(e) }) };
+  }
+  if (ui) answer.ui = ui;
+  return answer;
+}
+
 export async function screenEvent(event) {
-  var name = event.name;
-  var state = event.state || {};
-  // event.value viene de un campo (onSubmitted/onChanged), event.arg del SDK o de onTap con arg
-  var inputQ = String((event.value && event.value.q) || event.arg || (state.inputs && state.inputs.q) || "").trim();
+  const name = String((event && event.name) || "");
+  const state = (event && event.state) || {};
+  const tab = categoryOf(state.activeTab).id;
+  const query = String(state.query || "");
 
   if (name === "open") {
-    // Carga la primera página de la pestaña activa al abrir
-    var saved = null;
-    try { var sv = String(kino.storage.get("browse_state") || ""); if (sv) saved = JSON.parse(sv); } catch (_) {}
-    var tab = saved && saved.activeTab ? saved.activeTab : "populares";
-    var query = saved && saved.query ? saved.query : "";
-    var fresh = { activeTab: tab, query: query, items: [], hasMore: false, loading: true, pageCursor: 1, _tab: tab };
-    try {
-      var result = query ? await loadSearch(query, 1) : await loadBrowse(tab, 1);
-      return { state: Object.assign({}, fresh, { items: result.items, hasMore: result.hasNext, loading: false }) };
-    } catch (e) {
-      try { kino.log("screen open falló: " + e.message); } catch (_) {}
-      return { state: Object.assign({}, fresh, { loading: false }) };
-    }
-  }
-
-  if (name === "search") {
-    var q = inputQ || "";
-    if (!q) return { toast: "Escribe algo para buscar", toastEn: "Type something to search" };
-    // No retorna estado todavía — carga primero
-    try {
-      var sr = await loadSearch(q, 1);
-      return { state: { activeTab: "_s", query: q, items: sr.items, hasMore: sr.hasNext, loading: false, pageCursor: 1, _tab: q }, inputs: { q: q } };
-    } catch (e) {
-      try { kino.log("screen search falló: " + e.message); } catch (_) {}
-      return { state: { activeTab: "_s", query: q, items: [], hasMore: false, loading: false, pageCursor: 1, _tab: q }, inputs: { q: "" } };
-    }
-  }
-
-  if (name === "clearQuery") {
-    return { state: Object.assign({}, state, { activeTab: "populares", query: "", items: [], hasMore: false, loading: false, pageCursor: 1, _tab: null }), inputs: { q: "" } };
+    const saved = loadPlace() || {};
+    const startTab = categoryOf(saved.tab).id;
+    const startQuery = typeof saved.query === "string" ? saved.query.trim().slice(0, 100) : "";
+    return await showPage(startTab, startQuery, 1);
   }
 
   if (name === "tab") {
-    var tab = event.arg || "populares";
-    // Si ya tenemos datos para esta pestaña en el estado actual, los reutilizamos
-    if (state._tab === tab && state.items && state.items.length) {
-      return { state: Object.assign({}, state, { activeTab: tab }), inputs: { q: "" } };
-    }
-    // Carga fresca desde cero
-    try {
-      var tr = await loadBrowse(tab, 1);
-      return { state: Object.assign({}, state, { activeTab: tab, items: tr.items, hasMore: tr.hasNext, loading: false, pageCursor: 1, _tab: tab }), inputs: { q: "" } };
-    } catch (e) {
-      try { kino.log("screen tab falló: " + e.message); } catch (_) {}
-      return { state: Object.assign({}, state, { activeTab: tab, loading: false }), inputs: { q: "" } };
-    }
+    const wanted = categoryOf(valueOf(event, state, "tab")).id;
+    savePlace(wanted, "");
+    return await showPage(wanted, "", 1, [{ clear: "q" }]);
+  }
+
+  if (name === "search") {
+    const wanted = valueOf(event, state, "q").trim().slice(0, 100);
+    if (!wanted) return { toast: "Escribe algo para buscar", toastEn: "Type something to search" };
+    savePlace(tab, wanted);
+    return await showPage(tab, wanted, 1);
+  }
+
+  if (name === "clear") {
+    savePlace("populares", "");
+    return await showPage("populares", "", 1, [{ clear: "q" }]);
+  }
+
+  if (name === "retry") {
+    return await showPage(tab, query, 1);
   }
 
   if (name === "more") {
-    var cur = Number(state.pageCursor) || 1;
-    if (!state.hasMore) return null;
-    var next = cur + 1;
+    if (state.hasMore !== true) return null;
+    const current = Array.isArray(state.items) ? state.items : [];
+    if (current.length >= MAX_ITEMS) return { state: { hasMore: false } };
+    const next = (Number(state.pageCursor) || 1) + 1;
     try {
-      var mr = state.query ? await loadSearch(state.query, next) : await loadBrowse(state.activeTab, next);
-      return { state: Object.assign({}, state, { items: state.items.concat(mr.items), hasMore: mr.hasNext, pageCursor: next, loading: false }) };
+      const result = query ? await loadQuery(query, next) : await loadCategory(categoryOf(tab), next);
+      const known = new Set(current.map((item) => item.id));
+      const fresh = result.items.map(cardItem).filter((item) => !known.has(item.id));
+      return { state: { items: current.concat(fresh), hasMore: result.hasMore, pageCursor: next } };
     } catch (e) {
-      try { kino.log("screen more falló: " + e.message); } catch (_) {}
-      return { state: Object.assign({}, state, { loading: false }) };
+      try { kino.log("pantalla: más páginas: " + messageOf(e)); } catch (_) {}
+      return { state: { hasMore: false }, toast: "No se pudieron cargar más títulos",
+               toastEn: "Could not load more titles" };
     }
-  }
-
-  if (name === "back") {
-    return { route: { pop: true } };
   }
 
   return null;
